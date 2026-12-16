@@ -117,11 +117,13 @@ class GlobalHotkeys:
         if has_wanted and (not require_focus or is_dota_focused()):
             if force or not registered:
                 self._register_all(registered)
-        else:
-            if registered:
-                self._unregister_all(registered)
-            if force:
-                self.failed = []
+        elif force:
+            # Dota no está delante (p. ej. cambiando los atajos en Ajustes): se registran y se sueltan al
+            # momento solo para saber si otro programa ya los usa, y que Ajustes pueda avisar.
+            self._register_all(registered)
+            self._unregister_all(registered)
+        elif registered:
+            self._unregister_all(registered)
 
     def _loop(self, ready: threading.Event):
         self._tid = kernel32.GetCurrentThreadId()
