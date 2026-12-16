@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.2] - 2026-12-16
+
+### Fixed
+- The Ctrl+Enter / Ctrl+Shift+Enter hotkeys are now only active while Dota 2 is the focused window, so they no
+  longer open the box over other apps or block Ctrl+Enter in them (thanks to @TheSaw, #1).
+- Settings still warns when a hotkey is already used by another program, even when Dota is not open.
+
 ## [1.2.1] - 2026-11-25
 
 ### Changed
