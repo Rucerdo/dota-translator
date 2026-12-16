@@ -15,6 +15,19 @@ log = logging.getLogger(__name__)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+EVENT_SYSTEM_FOREGROUND = 0x0003
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD
+)
+
+user32.GetForegroundWindow.restype = wt.HWND
+user32.FindWindowW.restype = wt.HWND
+user32.SetWinEventHook.argtypes = [wt.DWORD, wt.DWORD, wt.HMODULE, WINEVENTPROC, wt.DWORD, wt.DWORD, wt.DWORD]
+user32.SetWinEventHook.restype = wt.HANDLE
+user32.UnhookWinEvent.argtypes = [wt.HANDLE]
+user32.UnhookWinEvent.restype = wt.BOOL
+
 WM_HOTKEY, WM_QUIT, WM_APP = 0x0312, 0x0012, 0x8000
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
 VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_LWIN, VK_RWIN = 0x10, 0x11, 0x12, 0x0D, 0x5B, 0x5C
@@ -81,10 +94,13 @@ class GlobalHotkeys:
             user32.PostThreadMessageW(self._tid, WM_QUIT, 0, 0)
         self._thread = None
 
-    def _register_all(self, registered: set):
+    def _unregister_all(self, registered: set):
         for hid in list(registered):
             user32.UnregisterHotKey(None, hid)
         registered.clear()
+
+    def _register_all(self, registered: set):
+        self._unregister_all(registered)
         self.failed = []
         with self._lock:
             wanted, names = dict(self._wanted), dict(self._names)
@@ -95,26 +111,57 @@ class GlobalHotkeys:
                 self.failed.append(names[hid])
                 log.warning("Windows no dejó registrar el atajo %s (¿lo usa otro programa?)", names[hid])
 
+    def _sync(self, registered: set, force: bool = False, require_focus: bool = True):
+        with self._lock:
+            has_wanted = bool(self._wanted)
+        if has_wanted and (not require_focus or is_dota_focused()):
+            if force or not registered:
+                self._register_all(registered)
+        else:
+            if registered:
+                self._unregister_all(registered)
+            if force:
+                self.failed = []
+
     def _loop(self, ready: threading.Event):
         self._tid = kernel32.GetCurrentThreadId()
         registered: set = set()
         msg = wt.MSG()
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)  # crea la cola de mensajes del hilo
-        self._register_all(registered)
+
+        def _on_foreground(_hook, _event, _hwnd, _id_obj, _id_child, _thread, _time):
+            self._sync(registered)
+
+        # Mantener referencia al callback mientras el hook esté activo
+        win_event_cb = WINEVENTPROC(_on_foreground)
+        hook = user32.SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+            None, win_event_cb, 0, 0, WINEVENT_OUTOFCONTEXT
+        )
+        if not hook:
+            log.warning("SetWinEventHook falló (err=%s); se usará el filtro al pulsar el atajo", ctypes.get_last_error())
+        self._sync(registered, force=True, require_focus=bool(hook))
         ready.set()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == WM_HOTKEY:
-                with self._lock:
-                    cb = self._callbacks.get(msg.wParam)
-                if cb:
-                    try:
-                        cb()
-                    except Exception:
-                        log.exception("error en un atajo")
-            elif msg.message == WM_APP:
-                self._register_all(registered)
-        for hid in registered:
-            user32.UnregisterHotKey(None, hid)
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY:
+                    if not is_dota_focused():
+                        continue
+                    with self._lock:
+                        cb = self._callbacks.get(msg.wParam)
+                    if cb:
+                        try:
+                            cb()
+                        except Exception:
+                            log.exception("error en un atajo")
+                elif msg.message == WM_APP:
+                    self._sync(registered, force=True, require_focus=bool(hook))
+                else:
+                    user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if hook:
+                user32.UnhookWinEvent(hook)
+            self._unregister_all(registered)
 
 
 # ---------------- envío de teclas (solo cuando tú mandas un mensaje) ----------------
@@ -158,6 +205,11 @@ def focus_window(hwnd: int):
 
 def dota_hwnd() -> int:
     return user32.FindWindowW(None, "Dota 2") or 0
+
+
+def is_dota_focused() -> bool:
+    hwnd = dota_hwnd()
+    return bool(hwnd and user32.GetForegroundWindow() == hwnd)
 
 
 def send_to_dota_chat(all_chat: bool, hwnd: int, press_enter: bool = True):
